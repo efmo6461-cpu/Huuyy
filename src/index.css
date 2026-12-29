@@ -1,0 +1,93 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-sans: "IBM Plex Sans Arabic", system-ui, -apple-system, sans-serif;
+
+  --color-canvas: #f7f8f9;
+  --color-studio: #eceff1;
+  --color-mist: #e2e6e9;
+  --color-ink: #141414;
+  --color-espresso: #281f1b;
+  --color-slate-muted: #5c6166;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+  }
+
+  html.dark {
+    background-color: #0f1011;
+    color: #f2f3f4;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Seamless edge feathering for vertical studio portrait on wide desktop viewports */
+.hero-portrait-mask {
+  mask-image: linear-gradient(
+    to right,
+    transparent 0%,
+    rgba(0, 0, 0, 0.72) 10%,
+    rgba(0, 0, 0, 1) 20%,
+    rgba(0, 0, 0, 1) 80%,
+    rgba(0, 0, 0, 0.72) 90%,
+    transparent 100%
+  );
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0%,
+    rgba(0, 0, 0, 0.72) 10%,
+    rgba(0, 0, 0, 1) 20%,
+    rgba(0, 0, 0, 1) 80%,
+    rgba(0, 0, 0, 0.72) 90%,
+    transparent 100%
+  );
+}
+
+@media (max-width: 767px) {
+  .hero-portrait-mask {
+    mask-image: none;
+    -webkit-mask-image: none;
+  }
+}
+
+/* Subtle linen weave micro-texture for studio garment flat plates */
+.fabric-grain {
+  background-image:
+    radial-gradient(rgba(20, 20, 20, 0.025) 1px, transparent 0),
+    radial-gradient(rgba(20, 20, 20, 0.018) 1px, transparent 0);
+  background-size: 16px 16px;
+  background-position: 0 0, 8px 8px;
+}
