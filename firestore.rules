@@ -1,0 +1,90 @@
+rules_version = '2';
+
+// Suggested Firestore Security Rules for project `brahim-c1f30`.
+// Paste and publish these rules in Firebase Console -> Firestore Database -> Rules.
+// For extra safety in production, replace `request.auth != null` with your exact admin email check:
+//   function isAdmin() { return request.auth != null && request.auth.token.email == 'your-admin@example.com' && request.auth.token.email_verified == true; }
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Storefront products: public read; signed-in admin write.
+    match /products/{productId} {
+      allow read: if true;
+      allow create, update: if isSignedIn()
+        && isValidString(request.resource.data.name, 1, 120)
+        && request.resource.data.price is number
+        && request.resource.data.price > 0
+        && request.resource.data.category in ['outerwear', 'hoodies', 'knitwear', 'trousers', 'shirts'];
+      allow delete: if isSignedIn();
+    }
+
+    // Customer orders: public create with validation; signed-in admin read/update/delete.
+    match /orders/{orderId} {
+      allow create: if request.resource.data.keys().hasAll([
+          'orderNumber', 'fullName', 'phone', 'city', 'address',
+          'paymentMethod', 'items', 'subtotalIqd', 'shippingIqd',
+          'totalIqd', 'currency', 'status', 'createdAt'
+        ])
+        && isValidString(request.resource.data.orderNumber, 4, 32)
+        && isValidString(request.resource.data.fullName, 1, 120)
+        && isValidString(request.resource.data.phone, 7, 32)
+        && isValidString(request.resource.data.city, 1, 60)
+        && isValidString(request.resource.data.address, 1, 240)
+        && request.resource.data.paymentMethod in ['cod', 'card']
+        && (!('giftNote' in request.resource.data) || isOptionalString(request.resource.data.giftNote, 180))
+        && request.resource.data.items is list
+        && request.resource.data.items.size() >= 1
+        && request.resource.data.items.size() <= 30
+        && request.resource.data.subtotalIqd is int
+        && request.resource.data.subtotalIqd > 0
+        && request.resource.data.shippingIqd is int
+        && (
+          (request.resource.data.subtotalIqd >= 100000 && request.resource.data.shippingIqd == 0)
+          || (request.resource.data.subtotalIqd < 100000 && request.resource.data.shippingIqd == 5000)
+        )
+        && request.resource.data.totalIqd == request.resource.data.subtotalIqd + request.resource.data.shippingIqd
+        && request.resource.data.currency == 'IQD'
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time;
+
+      allow read, delete: if isSignedIn();
+      allow update: if isSignedIn()
+        && request.resource.data.status in ['pending', 'processing', 'delivered'];
+    }
+
+    // Contact messages & newsletter signups: public create; signed-in admin read/update/delete.
+    match /messages/{messageId} {
+      allow create: if request.resource.data.keys().hasAll([
+          'email', 'source', 'status', 'createdAt'
+        ])
+        && isValidString(request.resource.data.email, 5, 160)
+        && (!('fullName' in request.resource.data) || isOptionalString(request.resource.data.fullName, 120))
+        && (!('phone' in request.resource.data) || isOptionalString(request.resource.data.phone, 32))
+        && (!('message' in request.resource.data) || isOptionalString(request.resource.data.message, 1000))
+        && request.resource.data.source in ['newsletter', 'contact']
+        && request.resource.data.status == 'new'
+        && request.resource.data.createdAt == request.time;
+
+      allow read, delete: if isSignedIn();
+      allow update: if isSignedIn()
+        && request.resource.data.status in ['new', 'read'];
+    }
+
+    // Default deny for everything else.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

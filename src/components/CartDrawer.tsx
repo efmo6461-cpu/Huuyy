@@ -1,6 +1,18 @@
 import { FormEvent, useEffect, useState } from 'react';
 import { Check, Minus, Plus, Trash2, X } from 'lucide-react';
-import { GarmentSize, PRODUCTS } from '../data/catalog';
+import { GarmentSize, Product, PRODUCTS } from '../data/catalog';
+import { createOrderInFirestore } from '../services/firestoreService';
+import {
+  generateDisplayOrderNumber,
+  getCooldownMessage,
+  getCooldownRemainingSeconds,
+  HONEYPOT_WRAPPER_CLASS,
+  isReasonableText,
+  isValidPhone,
+  recordFormSubmission,
+  sanitizeSingleLine,
+  sanitizeText,
+} from '../utils/spamProtection';
 import {
   CITIES,
   COLOR_LABELS_EN,
@@ -27,6 +39,7 @@ export interface CartItem {
 interface CartDrawerProps {
   open: boolean;
   items: CartItem[];
+  products?: Product[];
   lang: Language;
   onClose: () => void;
   onUpdateQty: (key: string, delta: number) => void;
@@ -42,6 +55,7 @@ const SHIPPING_FEE = 5000;
 export function CartDrawer({
   open,
   items,
+  products = PRODUCTS,
   lang,
   onClose,
   onUpdateQty,
@@ -49,8 +63,10 @@ export function CartDrawer({
   onClearBag,
 }: CartDrawerProps) {
   const [step, setStep] = useState<DrawerStep>('bag');
-  const [orderNumber, setOrderNumber] = useState<number>(1042);
+  const [orderNumber, setOrderNumber] = useState<string>('');
   const [confirmedTotal, setConfirmedTotal] = useState<number>(0);
+  const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
@@ -59,6 +75,7 @@ export function CartDrawer({
   const [paymentMethod, setPaymentMethod] = useState<'cod' | 'card'>('cod');
   const [giftEnabled, setGiftEnabled] = useState(false);
   const [giftMessage, setGiftMessage] = useState('');
+  const [companyFax, setCompanyFax] = useState('');
 
   useEffect(() => {
     if (!open) {
@@ -83,11 +100,11 @@ export function CartDrawer({
   const t = UI_TEXT[lang];
   const detailedItems = items
     .map((item) => {
-      const product = PRODUCTS.find((p) => p.id === item.productId);
+      const product = products.find((p) => p.id === item.productId);
       if (!product) return null;
       return { ...item, product };
     })
-    .filter(Boolean) as Array<CartItem & { product: (typeof PRODUCTS)[number] }>;
+    .filter(Boolean) as Array<CartItem & { product: Product }>;
 
   const subtotal = detailedItems.reduce(
     (sum, item) => sum + item.product.price * item.quantity,
@@ -100,12 +117,112 @@ export function CartDrawer({
   const cityLabel =
     CITIES.find((c) => c.value === city)?.[lang] ?? city;
 
-  const handleCheckoutSubmit = (e: FormEvent) => {
+  const handleCheckoutSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    setConfirmedTotal(total);
-    setOrderNumber((prev) => prev + 1);
-    onClearBag();
-    setStep('confirmed');
+    if (submitting) return;
+    setSubmitError(null);
+
+    if (detailedItems.length === 0) {
+      setSubmitError(
+        lang === 'ar'
+          ? 'حقيبة التسوق فارغة، أضف منتجاً واحداً على الأقل.'
+          : 'Your bag is empty. Please add at least one item.'
+      );
+      return;
+    }
+
+    // 1. Honeypot: silently succeed without saving anything to Firestore.
+    if (companyFax.trim().length > 0) {
+      setOrderNumber(generateDisplayOrderNumber());
+      setConfirmedTotal(total);
+      setCompanyFax('');
+      onClearBag();
+      setStep('confirmed');
+      return;
+    }
+
+    // 2. Cooldown: prevent repeated submissions within 30 seconds.
+    const waitSeconds = getCooldownRemainingSeconds('order');
+    if (waitSeconds > 0) {
+      setSubmitError(getCooldownMessage(waitSeconds, lang));
+      return;
+    }
+
+    // 3. Sanitize and validate fields before calling Firestore.
+    const cleanName = sanitizeSingleLine(fullName, 120);
+    const cleanPhone = sanitizeSingleLine(phone, 32);
+    const cleanCity = sanitizeSingleLine(city, 60);
+    const cleanAddress = sanitizeSingleLine(address, 240);
+    const cleanGiftNote = giftEnabled ? sanitizeText(giftMessage, 180) : '';
+
+    if (!isReasonableText(cleanName, 2, 120)) {
+      setSubmitError(
+        lang === 'ar'
+          ? 'يرجى إدخال اسم كامل صحيح (حرفان على الأقل).'
+          : 'Please enter a valid full name (at least 2 characters).'
+      );
+      return;
+    }
+    if (!isValidPhone(cleanPhone)) {
+      setSubmitError(
+        lang === 'ar'
+          ? 'يرجى إدخال رقم هاتف صحيح (7 إلى 15 رقماً).'
+          : 'Please enter a valid phone number (7 to 15 digits).'
+      );
+      return;
+    }
+    if (!isReasonableText(cleanAddress, 5, 240)) {
+      setSubmitError(
+        lang === 'ar'
+          ? 'يرجى إدخال عنوان توصيل واضح (5 أحرف على الأقل).'
+          : 'Please enter a clear delivery address (at least 5 characters).'
+      );
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const created = await createOrderInFirestore({
+        fullName: cleanName,
+        phone: cleanPhone,
+        city: cleanCity,
+        address: cleanAddress,
+        paymentMethod,
+        giftNote: cleanGiftNote,
+        items: detailedItems.map((it) => ({
+          productId: it.product.id,
+          productName: it.product.name,
+          colorName: it.colorName,
+          size: it.size,
+          quantity: it.quantity,
+          unitPriceIqd: it.product.price,
+        })),
+      });
+      recordFormSubmission('order');
+      setCompanyFax('');
+      setOrderNumber(created.orderNumber);
+      setConfirmedTotal(created.totalIqd);
+      onClearBag();
+      setStep('confirmed');
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : '';
+      if (raw.includes('permission') || raw.includes('PERMISSION_DENIED')) {
+        setSubmitError(
+          lang === 'ar'
+            ? 'تعذّر حفظ الطلب بسبب صلاحيات قاعدة البيانات (Firestore Rules).'
+            : 'Unable to save order due to Firestore security rules.'
+        );
+      } else {
+        setSubmitError(
+          raw ||
+            (lang === 'ar'
+              ? 'تعذّر حفظ الطلب حالياً. يرجى المحاولة مرة أخرى.'
+              : 'Unable to save your order right now. Please try again.')
+        );
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -148,7 +265,7 @@ export function CartDrawer({
             </div>
             <h3 className="mt-6 text-xl font-medium">{t.orderReceived}</h3>
             <p className="tabular-nums mt-2 text-[13px] text-[#5C6166] dark:text-[#9BA0A6]">
-              {t.orderNumberLabel} #{orderNumber} — {t.preparingShipment}
+              {t.orderNumberLabel} <span dir="ltr">{orderNumber}</span> — {t.preparingShipment}
             </p>
 
             <div className="mt-8 w-full space-y-3 border-y border-black/[0.06] py-5 text-[13px] dark:border-white/[0.08]">
@@ -193,6 +310,20 @@ export function CartDrawer({
           </div>
         ) : step === 'checkout' ? (
           <form onSubmit={handleCheckoutSubmit} className="flex flex-1 flex-col overflow-y-auto px-6 py-6">
+            <div className={HONEYPOT_WRAPPER_CLASS} aria-hidden="true">
+              <label htmlFor="checkout-company-fax">Company Fax</label>
+              <input
+                id="checkout-company-fax"
+                name="company_fax"
+                type="text"
+                tabIndex={-1}
+                autoComplete="off"
+                data-lpignore="true"
+                value={companyFax}
+                onChange={(e) => setCompanyFax(e.target.value)}
+              />
+            </div>
+
             <div className="space-y-5">
               <div>
                 <label htmlFor="checkout-name" className="block text-[12px] text-[#5C6166] dark:text-[#9BA0A6]">
@@ -202,6 +333,7 @@ export function CartDrawer({
                   id="checkout-name"
                   type="text"
                   required
+                  maxLength={120}
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder={t.fullNamePlaceholder}
@@ -218,6 +350,7 @@ export function CartDrawer({
                   type="tel"
                   required
                   dir="ltr"
+                  maxLength={24}
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
                   placeholder="077X XXX XXXX"
@@ -270,6 +403,7 @@ export function CartDrawer({
                   id="checkout-address"
                   type="text"
                   required
+                  maxLength={240}
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
                   placeholder={t.addressPlaceholder}
@@ -335,11 +469,25 @@ export function CartDrawer({
                 </div>
               </div>
 
+              {submitError && (
+                <p
+                  role="alert"
+                  className="mt-4 border border-red-600/25 bg-red-500/8 px-4 py-3 text-[13px] text-red-700 dark:text-red-300"
+                >
+                  {submitError}
+                </p>
+              )}
+
               <button
                 type="submit"
-                className="mt-5 flex h-12 w-full items-center justify-center bg-[#141414] text-[14px] text-[#FAF9F7] transition-colors hover:bg-[#281F1B] dark:bg-[#F2F3F4] dark:text-[#111214] dark:hover:bg-white"
+                disabled={submitting}
+                className="mt-5 flex h-12 w-full items-center justify-center bg-[#141414] text-[14px] text-[#FAF9F7] transition-colors hover:bg-[#281F1B] disabled:opacity-50 dark:bg-[#F2F3F4] dark:text-[#111214] dark:hover:bg-white"
               >
-                {t.confirmOrder}
+                {submitting
+                  ? lang === 'ar'
+                    ? 'جارٍ الحفظ...'
+                    : 'Saving...'
+                  : t.confirmOrder}
               </button>
               <button
                 type="button"
@@ -448,8 +596,9 @@ export function CartDrawer({
                           <button
                             type="button"
                             onClick={() => onUpdateQty(item.key, 1)}
+                            disabled={item.quantity >= 50}
                             aria-label="+"
-                            className="flex h-8 w-8 items-center justify-center transition-colors hover:bg-black/5 dark:hover:bg-white/10"
+                            className="flex h-8 w-8 items-center justify-center transition-colors hover:bg-black/5 disabled:opacity-35 dark:hover:bg-white/10"
                           >
                             <Plus className="h-3 w-3" aria-hidden="true" />
                           </button>

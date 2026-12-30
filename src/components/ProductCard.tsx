@@ -94,7 +94,7 @@ export function ProductCard({
         >
           <Plus className="h-3.5 w-3.5 stroke-[1.6]" aria-hidden="true" />
           <span>
-            {t.quickAdd} — {product.sizes[1]}
+            {t.quickAdd} — {product.sizes[1] ?? product.sizes[0] ?? 'M'}
           </span>
         </button>
       </div>

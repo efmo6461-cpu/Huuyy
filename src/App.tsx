@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, Globe, Moon, Sun } from 'lucide-react';
 import {
   CategoryId,
@@ -26,6 +26,20 @@ import { ProductCard } from './components/ProductCard';
 import { ProductDrawer } from './components/ProductDrawer';
 import { CartDrawer, CartItem } from './components/CartDrawer';
 import { OutfitComposer } from './components/OutfitComposer';
+import { ContactDrawer } from './components/ContactDrawer';
+import { AdminDashboard } from './components/AdminDashboard';
+import {
+  fetchProductsFromFirestore,
+  saveContactMessageInFirestore,
+} from './services/firestoreService';
+import {
+  getCooldownMessage,
+  getCooldownRemainingSeconds,
+  HONEYPOT_WRAPPER_CLASS,
+  isValidEmail,
+  recordFormSubmission,
+  sanitizeSingleLine,
+} from './utils/spamProtection';
 
 const STORAGE_KEY = 'tamayuz_bag_v1';
 const SAVED_KEY = 'tamayuz_saved_v1';
@@ -95,10 +109,77 @@ export default function App() {
     return [];
   });
 
+  const [catalogProducts, setCatalogProducts] = useState<Product[]>(PRODUCTS);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const themeClickTimestampsRef = useRef<number[]>([]);
+  const themeResetTimerRef = useRef<number | null>(null);
+  const adminNavTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (themeResetTimerRef.current !== null) {
+        window.clearTimeout(themeResetTimerRef.current);
+      }
+      if (adminNavTimerRef.current !== null) {
+        window.clearTimeout(adminNavTimerRef.current);
+      }
+    };
+  }, []);
   const [newsletterEmail, setNewsletterEmail] = useState('');
+  const [newsletterWebsite, setNewsletterWebsite] = useState('');
   const [newsletterSubscribed, setNewsletterSubscribed] = useState(false);
+  const [newsletterBusy, setNewsletterBusy] = useState(false);
+  const [newsletterError, setNewsletterError] = useState<string | null>(null);
+  const [contactOpen, setContactOpen] = useState(false);
   const [lookbookImgFailed, setLookbookImgFailed] = useState(false);
+
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() =>
+    typeof window !== 'undefined' &&
+    window.location.pathname.replace(/\/+$/, '') === '/admin'
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      setIsAdminRoute(window.location.pathname.replace(/\/+$/, '') === '/admin');
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigateToPath = useCallback((path: '/' | '/admin') => {
+    if (window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+    setIsAdminRoute(path === '/admin');
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, []);
+
+  const loadFirestoreProducts = useCallback(async () => {
+    try {
+      const remote = await fetchProductsFromFirestore();
+      if (!remote || remote.length === 0) {
+        setCatalogProducts(PRODUCTS);
+        return;
+      }
+      setCatalogProducts(remote);
+      setCardColors((prev) => {
+        const next = { ...prev };
+        for (const p of remote) {
+          if (!next[p.id] && p.colors[0]) {
+            next[p.id] = p.colors[0].id;
+          }
+        }
+        return next;
+      });
+    } catch {
+      // Keep bundled catalog when Firestore products collection is unreadable or empty
+    }
+  }, []);
+
+  // Load products from Firestore once on mount; gracefully keep local catalog if empty or blocked
+  useEffect(() => {
+    void loadFirestoreProducts();
+  }, [loadFirestoreProducts]);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -253,7 +334,9 @@ export default function App() {
     setBagItems((prev) =>
       prev
         .map((item) =>
-          item.key === key ? { ...item, quantity: item.quantity + delta } : item
+          item.key === key
+            ? { ...item, quantity: Math.min(50, item.quantity + delta) }
+            : item
         )
         .filter((item) => item.quantity > 0)
     );
@@ -268,16 +351,23 @@ export default function App() {
   };
 
   const totalBagCount = useMemo(
-    () => bagItems.reduce((sum, item) => sum + item.quantity, 0),
-    [bagItems]
+    () =>
+      bagItems.reduce(
+        (sum, item) =>
+          catalogProducts.some((p) => p.id === item.productId)
+            ? sum + item.quantity
+            : sum,
+        0
+      ),
+    [bagItems, catalogProducts]
   );
 
   const visibleProducts = useMemo(() => {
     let base = showSavedOnly
-      ? PRODUCTS.filter((p) => savedIds.includes(p.id))
+      ? catalogProducts.filter((p) => savedIds.includes(p.id))
       : activeCategory === 'all'
-      ? PRODUCTS
-      : PRODUCTS.filter((p) => p.category === activeCategory);
+      ? catalogProducts
+      : catalogProducts.filter((p) => p.category === activeCategory);
 
     if (toneFilter !== 'all') {
       const swatch = TONE_SWATCHES.find((s) => s.id === toneFilter);
@@ -291,7 +381,7 @@ export default function App() {
     if (sortBy === 'price-asc') return [...base].sort((a, b) => a.price - b.price);
     if (sortBy === 'price-desc') return [...base].sort((a, b) => b.price - a.price);
     return base;
-  }, [activeCategory, showSavedOnly, savedIds, toneFilter, sortBy]);
+  }, [catalogProducts, activeCategory, showSavedOnly, savedIds, toneFilter, sortBy]);
 
   const toneLabel = (id: ToneFilter) => {
     if (id === 'all') return t.paletteAll;
@@ -302,17 +392,114 @@ export default function App() {
     return t.paletteEcru;
   };
 
-  const handleNewsletterSubmit = (e: FormEvent) => {
+  const handleNewsletterSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!newsletterEmail.trim()) return;
-    setNewsletterSubscribed(true);
-    setNewsletterEmail('');
+    if (newsletterBusy) return;
+    setNewsletterError(null);
+
+    // 1. Honeypot: silently succeed without saving anything to Firestore.
+    if (newsletterWebsite.trim().length > 0) {
+      setNewsletterSubscribed(true);
+      setNewsletterEmail('');
+      setNewsletterWebsite('');
+      return;
+    }
+
+    // 2. Cooldown: prevent repeated submissions within 30 seconds.
+    const waitSeconds = getCooldownRemainingSeconds('newsletter');
+    if (waitSeconds > 0) {
+      setNewsletterError(getCooldownMessage(waitSeconds, lang));
+      return;
+    }
+
+    // 3. Sanitize and validate email before calling Firestore.
+    const email = sanitizeSingleLine(newsletterEmail, 160).toLowerCase();
+    if (!isValidEmail(email)) {
+      setNewsletterError(
+        lang === 'ar'
+          ? 'يرجى إدخال بريد إلكتروني صحيح.'
+          : 'Please enter a valid email address.'
+      );
+      return;
+    }
+
+    setNewsletterBusy(true);
+    try {
+      await saveContactMessageInFirestore({ email, source: 'newsletter' });
+      recordFormSubmission('newsletter');
+      setNewsletterSubscribed(true);
+      setNewsletterEmail('');
+      setNewsletterWebsite('');
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : '';
+      if (raw.includes('permission') || raw.includes('PERMISSION_DENIED')) {
+        setNewsletterError(
+          lang === 'ar'
+            ? 'تعذّر الحفظ بسبب صلاحيات قاعدة البيانات (Firestore Rules).'
+            : 'Unable to save due to Firestore security rules.'
+        );
+      } else {
+        setNewsletterError(
+          raw ||
+            (lang === 'ar'
+              ? 'تعذّر حفظ البريد الإلكتروني، حاول مرة أخرى.'
+              : 'Could not save your email. Please try again.')
+        );
+      }
+    } finally {
+      setNewsletterBusy(false);
+    }
   };
 
-  const toggleTheme = () =>
+  const toggleTheme = () => {
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+
+    const now = Date.now();
+    const WINDOW_MS = 3000;
+    const TARGET_CLICKS = 5;
+
+    const recentClicks = themeClickTimestampsRef.current.filter(
+      (ts) => now - ts <= WINDOW_MS
+    );
+    recentClicks.push(now);
+    themeClickTimestampsRef.current = recentClicks;
+
+    if (themeResetTimerRef.current !== null) {
+      window.clearTimeout(themeResetTimerRef.current);
+      themeResetTimerRef.current = null;
+    }
+
+    if (recentClicks.length >= TARGET_CLICKS) {
+      themeClickTimestampsRef.current = [];
+      showToast(
+        lang === 'ar' ? 'جاري فتح لوحة الإدارة...' : 'Opening admin dashboard...'
+      );
+      if (adminNavTimerRef.current !== null) {
+        window.clearTimeout(adminNavTimerRef.current);
+      }
+      adminNavTimerRef.current = window.setTimeout(() => {
+        adminNavTimerRef.current = null;
+        navigateToPath('/admin');
+      }, 550);
+      return;
+    }
+
+    themeResetTimerRef.current = window.setTimeout(() => {
+      themeClickTimestampsRef.current = [];
+      themeResetTimerRef.current = null;
+    }, WINDOW_MS);
+  };
   const toggleLang = () =>
     setLang((prev) => (prev === 'ar' ? 'en' : 'ar'));
+
+  if (isAdminRoute) {
+    return (
+      <AdminDashboard
+        onBackToStore={() => navigateToPath('/')}
+        onCatalogChanged={() => void loadFirestoreProducts()}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F7F8F9] text-[#141414] transition-colors duration-300 dark:bg-[#0F1011] dark:text-[#F2F3F4]">
@@ -452,10 +639,18 @@ export default function App() {
             {visibleProducts.length === 0 ? (
               <div className="py-20 text-center">
                 <p className="text-[15px] text-[#141414] dark:text-[#F2F3F4]">
-                  {showSavedOnly ? t.noSavedTitle : t.emptyBagTitle}
+                  {showSavedOnly
+                    ? t.noSavedTitle
+                    : lang === 'ar'
+                    ? 'لا توجد قطع مطابقة للاختيار الحالي.'
+                    : 'No matching pieces found.'}
                 </p>
                 <p className="mt-2 text-[13px] font-light text-[#5C6166] dark:text-[#9BA0A6]">
-                  {showSavedOnly ? t.noSavedSub : ''}
+                  {showSavedOnly
+                    ? t.noSavedSub
+                    : lang === 'ar'
+                    ? 'جرّب تغيير القسم أو لوحة الألوان.'
+                    : 'Try switching the category or color palette.'}
                 </p>
                 <button
                   type="button"
@@ -492,6 +687,7 @@ export default function App() {
         {/* Section 2: Interactive Styling Studio (Outfit Composer) */}
         <OutfitComposer
           lang={lang}
+          products={catalogProducts}
           onOpenProduct={(p) => setSelectedProduct(p)}
           onAddLook={handleAddLook}
         />
@@ -531,7 +727,7 @@ export default function App() {
 
                 <ul className="mt-8 divide-y divide-black/[0.08] border-y border-black/[0.08] dark:divide-white/[0.08] dark:border-white/[0.08]">
                   {LOOKBOOK_ITEMS.map((entry, idx) => {
-                    const product = PRODUCTS.find((p) => p.id === entry.productId);
+                    const product = catalogProducts.find((p) => p.id === entry.productId);
                     if (!product) return null;
                     const label =
                       lang === 'en' ? LOOKBOOK_LABELS_EN[idx]?.label ?? entry.label : entry.label;
@@ -654,6 +850,13 @@ export default function App() {
               >
                 {t.storyNav}
               </button>
+              <button
+                type="button"
+                onClick={() => setContactOpen(true)}
+                className="w-fit transition-colors hover:text-[#141414] dark:hover:text-[#F2F3F4]"
+              >
+                {lang === 'ar' ? 'تواصل معنا' : 'Contact'}
+              </button>
             </div>
 
             <div className="md:col-span-5">
@@ -662,34 +865,85 @@ export default function App() {
                 {t.newsletterSub}
               </p>
               {newsletterSubscribed ? (
-                <div className="mt-4 flex items-center gap-2 text-[13px]">
-                  <Check className="h-4 w-4 stroke-[1.6]" aria-hidden="true" />
-                  <span>{t.subscribedMsg}</span>
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="mt-4 space-y-2 text-[13px]"
+                >
+                  <div className="flex items-center gap-2">
+                    <Check className="h-4 w-4 shrink-0 stroke-[1.6]" aria-hidden="true" />
+                    <span>{t.subscribedMsg}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewsletterSubscribed(false);
+                      setNewsletterError(null);
+                    }}
+                    className="text-[11px] text-[#5C6166] underline-offset-4 transition-colors hover:text-[#141414] hover:underline dark:text-[#9BA0A6] dark:hover:text-[#F2F3F4]"
+                  >
+                    {lang === 'ar' ? 'إضافة بريد آخر' : 'Use another email'}
+                  </button>
                 </div>
               ) : (
-                <form
-                  onSubmit={handleNewsletterSubmit}
-                  className="mt-4 flex max-w-sm items-end gap-3"
-                >
-                  <label htmlFor="newsletter-email" className="sr-only">
-                    {t.emailPlaceholder}
-                  </label>
-                  <input
-                    id="newsletter-email"
-                    type="email"
-                    required
-                    value={newsletterEmail}
-                    onChange={(e) => setNewsletterEmail(e.target.value)}
-                    placeholder={t.emailPlaceholder}
-                    className="h-10 flex-1 border-b border-black/25 bg-transparent text-[13px] placeholder:text-[#8E949A] focus:border-[#141414] focus:outline-none dark:border-white/25 dark:placeholder:text-[#666A70] dark:focus:border-[#F2F3F4]"
-                  />
-                  <button
-                    type="submit"
-                    className="h-10 shrink-0 whitespace-nowrap border-b border-current px-2 text-[13px] transition-opacity hover:opacity-65"
+                <div>
+                  <form
+                    onSubmit={handleNewsletterSubmit}
+                    className="mt-4 flex max-w-sm items-end gap-3"
                   >
-                    {t.subscribe}
-                  </button>
-                </form>
+                    <div className={HONEYPOT_WRAPPER_CLASS} aria-hidden="true">
+                      <label htmlFor="newsletter-website">Website</label>
+                      <input
+                        id="newsletter-website"
+                        name="website"
+                        type="text"
+                        tabIndex={-1}
+                        autoComplete="off"
+                        data-lpignore="true"
+                        value={newsletterWebsite}
+                        onChange={(e) => setNewsletterWebsite(e.target.value)}
+                      />
+                    </div>
+                    <label htmlFor="newsletter-email" className="sr-only">
+                      {t.emailPlaceholder}
+                    </label>
+                    <input
+                      id="newsletter-email"
+                      type="email"
+                      required
+                      dir="ltr"
+                      maxLength={160}
+                      value={newsletterEmail}
+                      onChange={(e) => {
+                        setNewsletterEmail(e.target.value);
+                        if (newsletterError) setNewsletterError(null);
+                      }}
+                      placeholder={t.emailPlaceholder}
+                      className={`h-10 flex-1 border-b border-black/25 bg-transparent text-[13px] placeholder:text-[#8E949A] focus:border-[#141414] focus:outline-none dark:border-white/25 dark:placeholder:text-[#666A70] dark:focus:border-[#F2F3F4] ${
+                        lang === 'ar' ? 'text-right' : 'text-left'
+                      }`}
+                    />
+                    <button
+                      type="submit"
+                      disabled={newsletterBusy}
+                      className="h-10 shrink-0 whitespace-nowrap border-b border-current px-2 text-[13px] transition-opacity hover:opacity-65 disabled:opacity-45"
+                    >
+                      {newsletterBusy
+                        ? lang === 'ar'
+                          ? 'جارٍ الحفظ...'
+                          : 'Saving...'
+                        : t.subscribe}
+                    </button>
+                  </form>
+                  {newsletterError && (
+                    <p
+                      role="alert"
+                      className="mt-2 text-[12px] text-[#7A352A] dark:text-[#E5988A]"
+                    >
+                      {newsletterError}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -705,6 +959,7 @@ export default function App() {
       <SectionsMenu
         open={sectionsOpen}
         activeCategory={activeCategory}
+        products={catalogProducts}
         savedCount={savedIds.length}
         lang={lang}
         theme={theme}
@@ -733,11 +988,19 @@ export default function App() {
       <CartDrawer
         open={bagOpen}
         items={bagItems}
+        products={catalogProducts}
         lang={lang}
         onClose={() => setBagOpen(false)}
         onUpdateQty={handleUpdateQty}
         onRemoveItem={handleRemoveItem}
         onClearBag={handleClearBag}
+      />
+
+      {/* Contact Messages Slide-Over */}
+      <ContactDrawer
+        open={contactOpen}
+        lang={lang}
+        onClose={() => setContactOpen(false)}
       />
 
       {/* Subtle Transient Feedback Toast */}

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { GarmentKind, HERO_IMAGE } from '../data/catalog';
 
 interface GarmentSvgProps {
@@ -188,6 +188,10 @@ export function GarmentPlate({
   label,
 }: GarmentPlateProps) {
   const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [photoUrl]);
 
   if (usePhoto && !imgFailed) {
     const isContain = photoFit === 'contain';

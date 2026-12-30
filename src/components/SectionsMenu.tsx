@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { ArrowLeft, ArrowRight, Globe, Moon, Sun, X } from 'lucide-react';
-import { CATEGORIES, CategoryId, PRODUCTS } from '../data/catalog';
+import { CATEGORIES, CategoryId, Product, PRODUCTS } from '../data/catalog';
 import {
   CATEGORY_LABELS,
   CATEGORY_SUBTITLES,
@@ -12,6 +12,7 @@ import {
 interface SectionsMenuProps {
   open: boolean;
   activeCategory: CategoryId;
+  products?: Product[];
   savedCount: number;
   lang: Language;
   theme: Theme;
@@ -26,6 +27,7 @@ interface SectionsMenuProps {
 export function SectionsMenu({
   open,
   activeCategory,
+  products = PRODUCTS,
   savedCount,
   lang,
   theme,
@@ -127,7 +129,7 @@ export function SectionsMenu({
 
                     <div className="flex shrink-0 items-center gap-4">
                       <span className="tabular-nums text-[13px] font-light text-[#5C6166] dark:text-[#9BA0A6]">
-                        {category.count}
+                        {products.filter((p) => p.category === category.id).length}
                       </span>
                       <ArrowIcon
                         className={`h-4 w-4 stroke-[1.4] text-[#5C6166] transition-transform duration-200 group-hover:text-[#141414] dark:text-[#9BA0A6] dark:group-hover:text-[#F2F3F4] ${arrowHover}`}
@@ -154,7 +156,7 @@ export function SectionsMenu({
                 </span>
                 <div className="flex shrink-0 items-center gap-4">
                   <span className="tabular-nums text-[13px] font-light text-[#5C6166] dark:text-[#9BA0A6]">
-                    {PRODUCTS.length}
+                    {products.length}
                   </span>
                   <ArrowIcon
                     className={`h-4 w-4 stroke-[1.4] text-[#5C6166] transition-transform duration-200 group-hover:text-[#141414] dark:text-[#9BA0A6] dark:group-hover:text-[#F2F3F4] ${arrowHover}`}

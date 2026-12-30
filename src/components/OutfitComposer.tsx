@@ -12,6 +12,7 @@ import { GarmentPlate } from './GarmentPlate';
 
 interface OutfitComposerProps {
   lang: Language;
+  products?: Product[];
   onOpenProduct: (product: Product) => void;
   onAddLook: (top: Product, bottom: Product) => void;
 }
@@ -55,29 +56,34 @@ function getHarmonyNote(topId: string, bottomId: string, lang: Language): string
 
 export function OutfitComposer({
   lang,
+  products = PRODUCTS,
   onOpenProduct,
   onAddLook,
 }: OutfitComposerProps) {
   const tops = useMemo(
     () =>
-      TOP_IDS.map((id) => PRODUCTS.find((p) => p.id === id)).filter(
+      TOP_IDS.map((id) => products.find((p) => p.id === id)).filter(
         Boolean
       ) as Product[],
-    []
+    [products]
   );
   const bottoms = useMemo(
     () =>
-      BOTTOM_IDS.map((id) => PRODUCTS.find((p) => p.id === id)).filter(
+      BOTTOM_IDS.map((id) => products.find((p) => p.id === id)).filter(
         Boolean
       ) as Product[],
-    []
+    [products]
   );
 
   const [topIdx, setTopIdx] = useState(0);
   const [bottomIdx, setBottomIdx] = useState(0);
 
-  const activeTop = tops[topIdx];
-  const activeBottom = bottoms[bottomIdx];
+  if (tops.length === 0 || bottoms.length === 0) return null;
+
+  const safeTopIdx = topIdx % tops.length;
+  const safeBottomIdx = bottomIdx % bottoms.length;
+  const activeTop = tops[safeTopIdx];
+  const activeBottom = bottoms[safeBottomIdx];
   const topColor = activeTop.colors[0];
   const bottomColor = activeBottom.colors[0];
   const totalPrice = activeTop.price + activeBottom.price;
